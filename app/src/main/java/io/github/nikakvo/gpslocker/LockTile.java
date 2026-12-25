@@ -102,6 +102,10 @@ public final class LockTile extends TileService {
         String sub;
         if (!on) {
             sub = "Off";
+        } else if (!LockService.sGpsOn) {
+            sub = "Location is off";
+        } else if (LockService.sBlocked) {
+            sub = "Location is blocked";
         } else if (LockService.sUsed > 0) {
             sub = LockService.sUsed + "/" + LockService.sVisible + " sats";
         } else {

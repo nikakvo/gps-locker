@@ -250,7 +250,7 @@
   <div class="row">
     <div class="row-main">
       <div class="row-title">Lock after boot</div>
-      <div class="row-sub">Start GPS Locker automatically when the phone starts</div>
+      <div class="row-sub">Start GPS Locker automatically after the first unlock of a boot</div>
     </div>
     <label class="switch act"><input type="checkbox" id="bootLock" onchange="setBootLock(this.checked)"><span class="slider"></span></label>
   </div>
@@ -423,6 +423,13 @@
   function render() {
     var s = live;
     var on = !!s.running;
+    // Lock on, but location is off: there is nothing live to show
+    var noLoc = on && s.gps_on === false;
+    if (noLoc) s = { running: true, gps_on: false, uptime_ms: s.uptime_ms };
+    // Location is on, but HyperOS / MIUI does not let the app have it
+    var blocked = on && !noLoc && !!s.blocked;
+    if (blocked !== render.blocked) { render.blocked = blocked; if (info) loadInfo(); }
+    var data = on && !noLoc && !blocked;
     var sats = satellites(s.sats);
     var withSig = sats.filter(function (x) { return x.l1 > 0 || x.l5 > 0; });
     var noSig = sats.length - withSig.length;
@@ -441,6 +448,14 @@
       set('heroState', s.gps_on === false ? 'location is off' : 'off');
       set('heroBig', '--<small> sats</small>');
       set('heroLine', 'Tap LOCK to hold the GPS on');
+    } else if (noLoc) {
+      set('heroState', 'location is off');
+      set('heroBig', '--<small> sats</small>');
+      set('heroLine', 'Turn on location, the satellites come by themselves');
+    } else if (blocked) {
+      set('heroState', 'location is blocked');
+      set('heroBig', '--<small> sats</small>');
+      set('heroLine', 'Allow Location all the time in the app settings');
     } else if (locked) {
       set('heroState', 'locked');
       set('heroBig', s.used + '<small> / ' + s.visible + ' sats</small>');
@@ -450,23 +465,23 @@
       set('heroBig', (s.used || 0) + '<small> / ' + (s.visible || 0) + ' sats</small>');
       set('heroLine', 'Keep the phone under open sky');
     }
-    set('hSub', on ? (locked ? 'locked · ' + s.used + ' satellites in fix' : 'searching satellites') : 'gnss keep-alive');
+    set('hSub', on ? (noLoc ? 'location is off' : blocked ? 'location is blocked' : locked ? 'locked · ' + s.used + ' satellites in fix' : 'searching satellites') : 'gnss keep-alive');
 
-    set('sSats', on ? (s.used + '<small>/' + s.visible + '</small>') : '-');
-    set('sSig', on ? (sigUsed + '<small>/' + sigs.length + '</small>') : '-');
-    set('sL5', on ? String(s.l5 != null ? s.l5 : withSig.filter(function (x) { return x.l5 > 0; }).length) : '-');
+    set('sSats', data ? (s.used + '<small>/' + s.visible + '</small>') : '-');
+    set('sSig', data ? (sigUsed + '<small>/' + sigs.length + '</small>') : '-');
+    set('sL5', data ? String(s.l5 != null ? s.l5 : withSig.filter(function (x) { return x.l5 > 0; }).length) : '-');
     set('sAcc', on && fix && fix.acc != null ? ('±' + Math.round(fix.acc) + '<small>m</small>') : '-');
     set('sTtff', on && s.ttff_ms > 0 ? ((s.ttff_ms / 1000).toFixed(1) + '<small>s</small>') : '-');
     set('sUp', on ? fmtDur(s.uptime_ms) : '-');
     set('sSpd', on && fix && fix.speed != null ? (Math.round(fix.speed * 3.6) + '<small>km/h</small>') : '-');
     set('sAlt', on && fix && fix.alt != null ? (Math.round(fix.alt) + '<small>m</small>') : '-');
-    set('sExp', on ? String(noSig) : '-');
+    set('sExp', data ? String(noSig) : '-');
 
     set('coords', on && fix ? (fix.lat.toFixed(6) + ', ' + fix.lon.toFixed(6)) : 'no fix yet');
 
-    renderChips(on ? withSig : []);
-    renderSky(on ? sats : []);
-    renderBars(on ? withSig : []);
+    renderChips(data ? withSig : []);
+    renderSky(data ? sats : []);
+    renderBars(data ? withSig : []);
   }
 
   function renderChips(sats) {
@@ -531,7 +546,7 @@
 
   function renderBars(sats) {
     var el = document.getElementById('bars');
-    if (!sats.length) { el.innerHTML = '<span class="muted">' + (live.running ? 'Waiting for satellite signals...' : 'Lock the GPS to see the satellites') + '</span>'; return; }
+    if (!sats.length) { el.innerHTML = '<span class="muted">' + (live.running ? (live.gps_on === false ? 'Location is off' : 'Waiting for satellite signals...') : 'Lock the GPS to see the satellites') + '</span>'; return; }
     sats.sort(function (a, b) { return (a.c - b.c) || (a.svid - b.svid); });
     el.innerHTML = sats.map(function (s) {
       var k = CONST[s.c] || { p: '?', c: 'var(--dim)' };
@@ -564,26 +579,33 @@
   }
 
   // ---------- actions ----------
+  function failText(r) {
+    if (r.code === -2) return 'No answer from the phone';
+    return 'Failed: ' + ((r.err || r.out).trim() || 'code ' + r.code);
+  }
+
   function toggleLock() {
     action(function () {
       var cmd = live.running ? 'stop' : 'start';
-      return exec(CLI + ' ' + cmd, 10000).then(function (r) {
-        toast(live.running ? 'GPS released' : 'Locking the GPS...');
-        setTimeout(poll, 600); setTimeout(poll, 1600);
+      return exec(CLI + ' ' + cmd, 20000).then(function (r) {
+        if (r.code === 0) toast(cmd === 'stop' ? 'GPS released' : (/Location is off/.test(r.out) ? 'Lock is on, turn on location' : 'GPS lock is on'));
+        else toast(failText(r));
+        poll(); setTimeout(poll, 1600);
+        return loadInfo();
       });
     });
   }
 
   function runAgps() {
     action(function () {
-      return exec(CLI + ' agps', 15000).then(function (r) { toast(r.code === 0 ? 'A-GPS refresh requested' : ('Failed: ' + (r.err || r.out))); });
+      return exec(CLI + ' agps', 15000).then(function (r) { toast(r.code === 0 ? 'A-GPS refresh requested' : failText(r)); });
     });
   }
 
   function runReset() {
     if (!confirm('Cold reset deletes all GPS assistance data. The next fix starts from zero and can take longer. Continue?')) return;
     action(function () {
-      return exec(CLI + ' reset', 15000).then(function (r) { toast(r.code === 0 ? 'Cold reset done' : ('Failed: ' + (r.err || r.out))); });
+      return exec(CLI + ' reset', 15000).then(function (r) { toast(r.code === 0 ? 'Cold reset requested' : failText(r)); });
     });
   }
 
@@ -594,8 +616,8 @@
     // keep enabled apps that are not installed right now (they return when reinstalled)
     (info && info.nav || []).forEach(function (a) { if (!a.installed && a.enabled) on.push(a.pkg); });
     action(function () {
-      return exec(CLI + " navapps set '" + on.join(' ') + "'", 20000).then(function () {
-        toast('Navigation apps updated');
+      return exec(CLI + " navapps set '" + on.join(' ') + "'", 20000).then(function (r) {
+        toast(r.code === 0 ? 'Navigation apps updated' : failText(r));
         return loadInfo();
       });
     });
@@ -603,17 +625,20 @@
 
   function setBootLock(v) {
     action(function () {
-      return exec(CLI + ' bootlock ' + (v ? 'on' : 'off'), 8000).then(function () { toast(v ? 'Lock after boot: on' : 'Lock after boot: off'); });
+      return exec(CLI + ' bootlock ' + (v ? 'on' : 'off'), 8000).then(function (r) {
+        toast(r.code === 0 ? (v ? 'Lock after boot: on' : 'Lock after boot: off') : failText(r));
+        return loadInfo();   // the switch shows what is really saved
+      });
     });
   }
 
   function openPermissions() {
-    action(function () { return exec(CLI + ' permissions', 8000); });
+    action(function () { return exec(CLI + ' permissions', 8000).then(function (r) { if (r.code !== 0) toast(failText(r)); }); });
   }
 
   function copyCoords() {
     var t = document.getElementById('coords').textContent;
-    if (!live.fix) { toast('No fix yet'); return; }
+    if (!live.running || live.gps_on === false || !live.fix) { toast('No fix yet'); return; }
     var done = function () { toast('Copied: ' + t); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(t).then(done, fallback);

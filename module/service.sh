@@ -11,7 +11,7 @@ sleep 10
 ensure_config
 log "boot: module start"
 
-# Reinstall the companion app if it was removed, or if the module ships a newer one
+# Reinstall the companion app if it was removed
 if ! is_installed; then
     if install_app "$MODDIR/GPSLocker.apk"; then
         log "boot: companion app reinstalled"
@@ -31,7 +31,26 @@ grant_all
 log "boot: second pass, access=$(check_access)"
 
 load_config
-if [ "$BOOT_LOCK" = "1" ]; then
-    am start -n "$TRAMPOLINE" -a "$PKG.START" >/dev/null 2>&1
-    log "boot: GPS lock started (BOOT_LOCK=1)"
+[ "$BOOT_LOCK" = "1" ] || exit 0
+
+# No app can start before the first unlock, so wait for it
+if ! user_unlocked; then
+    log "boot: GPS lock waits for the first unlock"
+    until user_unlocked; do sleep 5; done
+    sleep 5
+    # switched off, or locked by hand, in the meantime?
+    load_config
+    [ "$BOOT_LOCK" = "1" ] || { log "boot: lock after boot was switched off"; exit 0; }
 fi
+
+i=0
+while [ $i -lt 6 ]; do
+    if start_lock; then
+        log "boot: GPS lock is on (BOOT_LOCK=1)"
+        exit 0
+    fi
+    # a try before the first unlock says nothing
+    user_unlocked && i=$((i + 1))
+    sleep 10
+done
+log "boot: GPS lock did not start: $START_ERR"

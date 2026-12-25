@@ -25,12 +25,28 @@ GPS Locker
 EOF
 }
 
+# The return code only says that the system took the request
+gps_command() {
+    cmd location providers send-extra-command gps "$1" </dev/null
+}
+
+refresh_agps() {
+    gps_command force_time_injection && gps_command force_psds_injection
+}
+
 case "$1" in
 start)
-    am start -n "$TRAMPOLINE" -a "$PKG.START" >/dev/null 2>&1 && echo "GPS lock starting"
+    if start_lock; then
+        echo "GPS lock is on"
+        status_json | grep -q '"gps_on":false' && echo "Location is off, turn it on to get satellites"
+        exit 0
+    fi
+    echo "GPS lock did not start: $START_ERR" >&2
+    exit 1
     ;;
 stop)
-    am start -n "$TRAMPOLINE" -a "$PKG.STOP" >/dev/null 2>&1 && echo "GPS lock stopped"
+    stop_lock || { echo "GPS lock did not stop" >&2; exit 1; }
+    echo "GPS lock is off"
     ;;
 toggle)
     if is_running; then "$0" stop; else "$0" start; fi
@@ -61,26 +77,24 @@ info)
     printf ']}\n'
     ;;
 agps)
-    cmd location providers send-extra-command gps force_time_injection
-    cmd location providers send-extra-command gps force_psds_injection
+    refresh_agps || { log "agps: refresh request failed"; echo "The system refused the request" >&2; exit 1; }
     log "agps: refresh requested"
     echo "Assistance data refresh requested"
     ;;
 reset)
-    cmd location providers send-extra-command gps delete_aiding_data
+    gps_command delete_aiding_data || { log "reset: request failed"; echo "The system refused the request" >&2; exit 1; }
     sleep 1
-    cmd location providers send-extra-command gps force_time_injection
-    cmd location providers send-extra-command gps force_psds_injection
+    refresh_agps || { log "reset: refresh request failed"; echo "Reset requested, but the refresh was refused" >&2; exit 1; }
     log "reset: cold start requested"
-    echo "Assistance data deleted and refresh requested (next fix is a cold start)"
+    echo "Cold reset and refresh requested (next fix is a cold start)"
     ;;
 fix)
     grant_all
-    apply_nav_apps
+    apply_nav_apps || { echo "The navigation app list was not applied, see $LOG" >&2; exit 1; }
     echo "access: $(check_access)"
     ;;
 permissions)
-    open_permissions
+    open_permissions || { echo "Could not open the settings page" >&2; exit 1; }
     echo "$PERMISSION_HINT"
     ;;
 check)
@@ -93,8 +107,7 @@ check)
     ;;
 navapps)
     if [ "$2" = "set" ]; then
-        set_config NAV_APPS "\"$3\""
-        apply_nav_apps
+        set_nav_apps "$3" || exit $?
     fi
     load_config
     for app in $NAV_APPS; do
@@ -103,8 +116,8 @@ navapps)
     ;;
 bootlock)
     case "$2" in
-        on) set_config BOOT_LOCK 1; echo "Boot lock on" ;;
-        off) set_config BOOT_LOCK 0; echo "Boot lock off" ;;
+        on) set_config BOOT_LOCK 1 || exit 1; echo "Boot lock on" ;;
+        off) set_config BOOT_LOCK 0 || exit 1; echo "Boot lock off" ;;
         *) load_config; echo "Boot lock: $BOOT_LOCK" ;;
     esac
     ;;

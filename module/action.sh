@@ -8,11 +8,12 @@ if ! is_installed; then
     echo "Companion app missing, reinstalling..."
     install_app "$MODDIR/GPSLocker.apk" || { echo "Install failed, see /data/adb/gps-locker/gps-locker.log"; exit 1; }
     grant_all
+    settle_access
 fi
 
 if is_running; then
     echo "Releasing the GPS..."
-    am start -n "$TRAMPOLINE" -a "$PKG.STOP" >/dev/null 2>&1
+    stop_lock || { echo "The GPS lock did not stop, use Stop in the notification"; exit 1; }
     echo "GPS Locker is off"
     exit 0
 fi
@@ -29,7 +30,15 @@ if [ "$access" != "ok" ]; then
 fi
 
 echo "Locking the GPS..."
-am start -n "$TRAMPOLINE" -a "$PKG.START" >/dev/null 2>&1
+if ! start_lock; then
+    echo "GPS Locker did not start: $START_ERR"
+    exit 1
+fi
+if status_json | grep -q '"gps_on":false'; then
+    echo "GPS Locker is on, but location is off."
+    echo "Turn on location, the satellites come by themselves."
+    exit 0
+fi
 i=0
 while [ $i -lt 20 ]; do
     sleep 1
@@ -45,5 +54,5 @@ done
 if is_running; then
     echo "GPS Locker is on, still searching for satellites"
 else
-    echo "GPS Locker did not start, see: su -c '/data/adb/modules/gps-locker/gpslocker.sh check'"
+    echo "GPS Locker stopped again, see: su -c '/data/adb/modules/gps-locker/gpslocker.sh check'"
 fi

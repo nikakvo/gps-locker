@@ -181,6 +181,7 @@
   </div>
   <p>The request goes straight to the GPS chip, not through Google Play services, so it works with or without them.</p>
   <p>The companion app has no icon and no screen. It is only a background service, the tile and the notification. It has no internet permission and sends nothing anywhere.</p>
+  <p>The order does not matter: with location switched off the lock waits, and it takes the satellites by itself when you turn location on. If the receiver goes silent, GPS Locker asks for it again.</p>
   <h3>Faster first fix</h3>
   <p>How fast the first position comes depends on the assistance data the chip has: predicted satellite orbits (XTRA / PSDS) and the exact time. Android downloads them by itself. <strong>Refresh A-GPS</strong> in Tools asks for a fresh copy right now. GPS Locker does <strong>not</strong> replace your <code>gps.conf</code>: the vendor file is tuned for your chip, and copies from other phones do more harm than good.</p>
 </div>
@@ -189,7 +190,7 @@
 <div class="sec-title" id="ways">4 · tile, notification, action</div>
 <div class="box">
   <div class="tw"><table>
-    <tr><td>Tile</td><td>On / off. While on, the subtitle shows <code>14/22 sats</code> or <code>Searching</code>.</td></tr>
+    <tr><td>Tile</td><td>On / off. While on, the subtitle shows <code>14/22 sats</code>, <code>Searching</code> or <code>Location is off</code>. HyperOS 3 shows only the name and the color of the tile; the notification has the details there.</td></tr>
     <tr><td>Notification</td><td>Satellites in the fix, accuracy, how many have L5, and per system (GPS, GLO, BDS, GAL). <strong>Stop</strong> releases the GPS.</td></tr>
     <tr><td>Action</td><td>The Action button of the module in your root manager does the same as the tile and prints the result.</td></tr>
     <tr><td>WebUI</td><td>The big <strong>LOCK</strong> button, plus everything below.</td></tr>
@@ -249,7 +250,7 @@
 <div class="box">
   <p>Android gives apps in the background a new position only every few minutes. A navigation app you switched away from then shows an old position for a moment when you come back.</p>
   <p>Apps switched on here are exempt from that limit (Android's background location throttle whitelist), so they keep getting the position every second even in the background. OsmAnd, Waze, Sygic and Google Maps are on by default; other known navigation apps appear when they are installed.</p>
-  <p>Uninstalling the module puts the system list back as it was.</p>
+  <p>The module remembers which entries it added and takes out only those, when you switch an app off or uninstall. Entries from you or other tools stay.</p>
 </div>
 
 <!-- 9 -->
@@ -262,14 +263,14 @@
     <li>Permissions → Location → <strong>Allow all the time</strong>.</li>
     <li>Notifications → on.</li>
   </ol>
-  <p>This is needed once. HyperOS keeps it, also through module updates.</p>
+  <p>HyperOS can put the block back when the companion app is updated. The installer waits for that and allows everything again, and so does every start from the WebUI, the Action button or the command line. If the notification says <strong>The system blocks location</strong>, tap it to open the settings page.</p>
 </div>
 
 <!-- 10 -->
 <div class="sec-title" id="battery">10 · battery</div>
 <div class="box">
   <p>A GPS receiver that never sleeps uses power: on a modern phone roughly as much as a navigation app with the screen off. That is fine in a car with a charger, not for a whole day in your pocket. Switch GPS Locker off when you no longer need it.</p>
-  <p><strong>Lock after boot</strong> in Settings starts it automatically at every boot. Leave it off unless the phone lives in a car.</p>
+  <p><strong>Lock after boot</strong> in Settings starts it automatically at every boot, right after you unlock the phone for the first time (Android starts no app before that). Leave it off unless the phone lives in a car.</p>
 </div>
 
 <!-- 11 -->
@@ -279,13 +280,13 @@
     <tr class="th-row"><th>path</th><th>what</th></tr>
     <tr><td>/data/adb/gps-locker/</td><td>Everything the module keeps, in one folder:
       <code>config.conf</code> (settings, below), <code>gps-locker.log</code> (boot and tool log),
-      <code>throttle_whitelist.orig</code> (the system's own list, restored at uninstall).</td></tr>
+      <code>throttle_added</code> (the navigation apps the module added to the system's list).</td></tr>
     <tr><td>/data/adb/modules/gps-locker/</td><td>The module itself, the companion app (<code>GPSLocker.apk</code>) and the command line script.</td></tr>
   </table></div>
   <h3>config.conf</h3>
   <div class="tw"><table>
     <tr><td>BOOT_LOCK</td><td><code>1</code> / <code>0</code> - lock after boot</td></tr>
-    <tr><td>NAV_APPS</td><td>package names, space separated</td></tr>
+    <tr><td>NAV_APPS</td><td>package names, separated by spaces: letters, digits, dots and underscores</td></tr>
   </table></div>
 </div>
 
@@ -322,6 +323,8 @@
 <div class="box">
   <h3>The tile turns on, but no notification and no satellites</h3>
   <p>The system blocks the app. Run <code>check</code>; if it says <span class="pill warn">blocked</span>, follow <a href="#perm" style="color:var(--blue)">section 9</a>.</p>
+  <h3>Location is off</h3>
+  <p>The lock is on, but the phone's location switch is off. Turn on location and the satellites come within seconds, there is no need to lock again.</p>
   <h3>No tile in Quick Settings</h3>
   <p>Quick Settings → Edit → find <strong>GPS Locker</strong> in the list of available tiles and drag it up. After the app was reinstalled the tile has to be added again.</p>
   <h3>Searching for a long time</h3>
@@ -335,9 +338,11 @@
 <div class="sec-title" id="uninstall">14 · update &amp; uninstall</div>
 <div class="box">
   <h3>Updating the module</h3>
-  <p>Flash the new zip. The companion app is updated in place: settings, the tile and the permissions you allowed are kept.</p>
+  <p>Flash the new zip. The companion app is updated in place: settings, the tile and the permissions you allowed are kept. If the GPS lock is on, the update has to stop it for a moment and then starts it again.</p>
+  <h3>Switching the module off</h3>
+  <p>A module that is only disabled in the root manager does not run at boot, but the companion app, the tile and the exemptions stay and keep working. To take everything away, uninstall the module.</p>
   <h3>Uninstall</h3>
-  <p>Remove the module in your root manager and reboot. The companion app is removed, the battery and Millet exemptions are taken back, the app is unlocked in recents, the system's background location list is restored and <code>/data/adb/gps-locker/</code> is deleted.</p>
+  <p>Remove the module in your root manager and reboot. The cleanup runs about half a minute after the phone has started, because the system services it needs are not there earlier. The companion app is removed, the battery and Millet exemptions are taken back, the app is unlocked in recents, the entries the module added to the system's background location list are taken out and <code>/data/adb/gps-locker/</code> is deleted.</p>
 </div>
 
 <div class="footer">

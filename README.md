@@ -18,7 +18,7 @@ anything else.
 ## Features
 
 - **Quick Settings tile** - one tap to lock, one tap to release. The subtitle shows the live
-  satellite count (`14/22 sats`).
+  satellite count (`14/22 sats`) on systems that draw it; HyperOS 3 shows only the name.
 - **Live notification** - satellites in the fix, accuracy, how many have L5, and a count per
   system (GPS, GLONASS, BeiDou, Galileo).
 - **WebUI** - big lock button, live stats, sky plot, signal bars per satellite, A-GPS refresh and

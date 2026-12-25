@@ -2,12 +2,16 @@ package io.github.nikakvo.gpslocker;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.AppOpsManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.drawable.Icon;
@@ -16,11 +20,14 @@ import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.location.LocationRequest;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Process;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -52,8 +59,22 @@ public final class LockService extends Service {
 
     private static final String CHANNEL_ID = "gps_lock";
     private static final int NOTIF_ID = 1;
+    /** "The lock could not start", stays after the service is gone. */
+    private static final int NOTIF_ERROR_ID = 2;
     private static final long INTERVAL_MS = 1000L;
     private static final long FIX_STALE_MS = 5000L;
+    /** Lets the system finish its own work after a location switch, and merges its two broadcasts. */
+    private static final long SWITCH_SETTLE_MS = 500L;
+    /** No sign of life from the receiver for this long: ask for it again. Doubles up to the maximum. */
+    private static final long SILENCE_MIN_MS = 5000L;
+    /** The same for a receiver that did answer before. */
+    private static final long SILENCE_ALIVE_MS = 15000L;
+    private static final long SILENCE_MAX_MS = 120000L;
+    private static final long WATCH_MS = 5000L;
+    /** Silent for this long and the app op is closed: say that location is blocked. */
+    private static final long BLOCKED_AFTER_MS = 2000L;
+    /** The satellites of a first fix follow about 1 s after it. A chip that never names them gets this long. */
+    private static final long FIRST_FIX_GRACE_MS = 3000L;
 
     /** Constellation short names, indexed by GnssStatus.CONSTELLATION_* */
     private static final String[] CONST_NAMES = {"UNK", "GPS", "SBAS", "GLO", "QZSS", "BDS", "GAL", "NavIC"};
@@ -63,6 +84,8 @@ public final class LockService extends Service {
     static volatile int sUsed;
     static volatile int sVisible;
     static volatile int sL5;
+    static volatile boolean sGpsOn = true;
+    static volatile boolean sBlocked;
     /** Set by ToggleActivity: run on the main thread once startForeground() was attempted. */
     static Runnable sStartWaiter;
 
@@ -72,33 +95,62 @@ public final class LockService extends Service {
     private Handler handler;
     private Executor executor;
 
-    private boolean locking;
+    private volatile boolean locking;
+    private boolean destroyed;
+    private boolean receiverRegistered;
+    /** Was the GPS on when we last looked? A request made while it is off never comes alive. */
+    private boolean gpsWasOn;
+    private long lastSignOfLife;
+    private long silenceMs = SILENCE_MIN_MS;
+    private boolean answered;
+    private boolean silentBefore;
+    /** HyperOS can close the location app op while the permission itself stays granted. */
+    private volatile boolean blocked;
+    /** Last answer of the receiver, or the moment from which one could be expected. */
+    private long lastAnswer;
+    /** Has the receiver itself fixed a position in this search? */
+    private boolean gotFix;
+    /** What the engine said about its first fix, and when. Shown together with the position. */
+    private long engineTtffMs = -1;
+    private long engineFixAt;
     private volatile Location lastFix;
     private volatile long lastFixElapsed;
     private volatile GnssStatus lastStatus;
     private volatile long startedElapsed;
+    /** Start of the current search: the lock itself, or location coming back. */
+    private volatile long searchElapsed;
     private volatile long ttffMs = -1;
     private long lastPublish;
     private int lastTileUsed = -1;
     private boolean lastTileLocked;
+    private boolean lastTileGpsOn = true;
 
     private final LocationListener locationListener = new LocationListener() {
         @Override
         public void onLocationChanged(Location loc) {
+            // The system can hand out an older position before any satellite is heard
+            long now = SystemClock.elapsedRealtime();
+            boolean first = !gotFix;
+            if (first && !satellitesInFix(lastStatus)
+                    && (engineTtffMs < 0 || now - engineFixAt < FIRST_FIX_GRACE_MS)) return;
+            gotFix = true;
+            lastFixElapsed = now;
             lastFix = loc;
-            lastFixElapsed = SystemClock.elapsedRealtime();
-            if (ttffMs < 0) ttffMs = lastFixElapsed - startedElapsed;
-            publish(false);
+            alive();
+            // Engine-reported time to first fix is more precise than our own clock
+            if (ttffMs < 0) ttffMs = engineTtffMs >= 0 ? engineTtffMs : now - searchElapsed;
+            // At once, so the satellite count and the position appear together
+            publish(first);
         }
 
         @Override
         public void onProviderEnabled(String provider) {
-            publish(true);
+            locationSwitched();
         }
 
         @Override
         public void onProviderDisabled(String provider) {
-            publish(true);
+            locationSwitched();
         }
     };
 
@@ -106,13 +158,32 @@ public final class LockService extends Service {
         @Override
         public void onSatelliteStatusChanged(GnssStatus status) {
             lastStatus = status;
+            alive();
             publish(false);
         }
 
         @Override
         public void onFirstFix(int ttffMillis) {
-            // Engine-reported time to first fix is more precise than our own clock
-            ttffMs = ttffMillis;
+            engineTtffMs = ttffMillis;
+            engineFixAt = SystemClock.elapsedRealtime();
+            if (gotFix) ttffMs = ttffMillis;
+        }
+    };
+
+    /** Location switched on or off (MODE_CHANGED and PROVIDERS_CHANGED). Runs on the GPS thread. */
+    private final BroadcastReceiver locationSwitch = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            locationSwitched();
+        }
+    };
+
+    private final Runnable checkSwitch = this::checkLocation;
+    private final Runnable watch = new Runnable() {
+        @Override
+        public void run() {
+            checkLocation();
+            handler.postDelayed(this, WATCH_MS);
         }
     };
 
@@ -170,41 +241,169 @@ public final class LockService extends Service {
         if (r != null) r.run();
     }
 
-    @SuppressLint("MissingPermission")
     private synchronized void startLocking() {
+        if (destroyed) return;
         if (locking) {
             publish(true);
             return;
         }
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
                 != PackageManager.PERMISSION_GRANTED) {
-            nm.notify(NOTIF_ID, buildNotification("Location permission missing",
-                    "Reinstall the module to grant it"));
+            fail("Location permission missing", "Tap to open the settings and allow Location all the time");
             return;
         }
 
         startedElapsed = SystemClock.elapsedRealtime();
-        ttffMs = -1;
-        lastFix = null;
-        lastStatus = null;
+        clearLive();
+        gpsWasOn = gpsEnabled();
+        blocked = false;
+        sBlocked = false;
+        lastAnswer = startedElapsed;
+        silenceMs = SILENCE_MIN_MS;
+        try {
+            requestGps();
+        } catch (RuntimeException e) {
+            Log.e(TAG, "GPS request failed", e);
+            releaseGps();
+            fail("GPS request failed", String.valueOf(e.getMessage()));
+            return;
+        }
 
+        IntentFilter f = new IntentFilter(LocationManager.MODE_CHANGED_ACTION);
+        f.addAction(LocationManager.PROVIDERS_CHANGED_ACTION);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(locationSwitch, f, null, handler, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(locationSwitch, f, null, handler);
+        }
+        receiverRegistered = true;
+        handler.postDelayed(watch, WATCH_MS);
+        handler.postDelayed(checkSwitch, BLOCKED_AFTER_MS);
+
+        locking = true;
+        sRunning = true;
+        nm.cancel(NOTIF_ERROR_ID);
+        Log.i(TAG, "GPS lock started");
+        publish(true);
+    }
+
+    @SuppressLint("MissingPermission")
+    private void requestGps() {
         LocationRequest req = new LocationRequest.Builder(INTERVAL_MS)
                 .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
                 .setMinUpdateIntervalMillis(INTERVAL_MS)
                 .build();
+        searchElapsed = SystemClock.elapsedRealtime();
+        lastSignOfLife = searchElapsed;
+        answered = false;
+        silentBefore = false;
+        lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, req, executor, locationListener);
+        lm.registerGnssStatusCallback(executor, gnssCallback);
+    }
+
+    private void releaseGps() {
         try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, req, executor, locationListener);
-            lm.registerGnssStatusCallback(executor, gnssCallback);
+            lm.removeUpdates(locationListener);
+            lm.unregisterGnssStatusCallback(gnssCallback);
         } catch (RuntimeException e) {
-            Log.e(TAG, "GPS request failed", e);
-            nm.notify(NOTIF_ID, buildNotification("GPS request failed", String.valueOf(e.getMessage())));
+            Log.w(TAG, "GPS release failed", e);
+        }
+    }
+
+    private boolean gpsEnabled() {
+        return lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
+    }
+
+    private void locationSwitched() {
+        handler.removeCallbacks(checkSwitch);
+        handler.postDelayed(checkSwitch, SWITCH_SETTLE_MS);
+    }
+
+    /**
+     * Android registers a request made while location is off as "not permitted" and never
+     * looks at it again, so the lock would search forever. When location comes on, or the
+     * receiver gives no sign of life at all, the request is made again.
+     */
+    private synchronized void checkLocation() {
+        if (!locking) return;
+        boolean on = gpsEnabled();
+        if (!on) {
+            if (gpsWasOn) Log.i(TAG, "Location is off");
+            gpsWasOn = false;
+            blocked = false;
+            clearLive();
+            publish(true);
             return;
         }
-
-        locking = true;
-        sRunning = true;
-        Log.i(TAG, "GPS lock started");
+        long now = SystemClock.elapsedRealtime();
+        if (!gpsWasOn) lastAnswer = now;
+        // While location is off the system closes the app op for everybody, and opens it a
+        // moment after the switch. So it only counts with location on and a silent receiver.
+        boolean wasBlocked = blocked;
+        blocked = now - lastAnswer >= BLOCKED_AFTER_MS && !appOpOpen();
+        if (blocked != wasBlocked) {
+            Log.i(TAG, blocked ? "The system blocks location for the app" : "Location is allowed again");
+            publish(true);
+        }
+        long silent = now - lastSignOfLife;
+        if (wasBlocked && !blocked && !answered) {
+            silenceMs = SILENCE_MIN_MS;
+        } else if (!gpsWasOn) {
+            Log.i(TAG, "Location is on, asking for the GPS again");
+            silenceMs = SILENCE_MIN_MS;
+        } else if (silent < silenceMs) {
+            silentBefore = false;
+            return;
+        } else if (answered && !silentBefore) {
+            // The phone may just have slept, with the answers still in the queue behind
+            // this check. A living request must not be cut, so look once more first.
+            silentBefore = true;
+            return;
+        } else {
+            Log.i(TAG, "Nothing from the GPS for " + silent + " ms, asking again");
+            silenceMs = Math.min(silenceMs * 2, SILENCE_MAX_MS);
+        }
+        gpsWasOn = true;
+        clearLive();
+        releaseGps();
+        try {
+            requestGps();
+        } catch (RuntimeException e) {
+            // The next check tries again
+            Log.e(TAG, "GPS request failed", e);
+        }
         publish(true);
+    }
+
+    private void alive() {
+        lastSignOfLife = SystemClock.elapsedRealtime();
+        lastAnswer = lastSignOfLife;
+        silenceMs = SILENCE_ALIVE_MS;
+        answered = true;
+        silentBefore = false;
+    }
+
+    /** Forget position and satellites, so nothing old is shown as live. */
+    private void clearLive() {
+        lastFix = null;
+        lastStatus = null;
+        ttffMs = -1;
+        gotFix = false;
+        engineTtffMs = -1;
+    }
+
+    private boolean appOpOpen() {
+        return getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_FINE_LOCATION, Process.myUid(), getPackageName())
+                == AppOpsManager.MODE_ALLOWED;
+    }
+
+    private static boolean satellitesInFix(GnssStatus st) {
+        if (st == null) return false;
+        for (int i = 0; i < st.getSatelliteCount(); i++) {
+            if (st.usedInFix(i)) return true;
+        }
+        return false;
     }
 
     private synchronized void stopLocking() {
@@ -214,13 +413,35 @@ public final class LockService extends Service {
         sUsed = 0;
         sVisible = 0;
         sL5 = 0;
-        try {
-            lm.removeUpdates(locationListener);
-            lm.unregisterGnssStatusCallback(gnssCallback);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "GPS release failed", e);
+        if (receiverRegistered) {
+            unregisterReceiver(locationSwitch);
+            receiverRegistered = false;
         }
+        handler.removeCallbacks(watch);
+        handler.removeCallbacks(checkSwitch);
+        releaseGps();
         Log.i(TAG, "GPS lock stopped");
+        refreshTile();
+    }
+
+    private PendingIntent settingsIntent() {
+        return PendingIntent.getActivity(this, 2,
+                new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", getPackageName(), null))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    /** The lock cannot run: say why in a normal notification and leave no service behind. */
+    private void fail(String title, String text) {
+        nm.notify(NOTIF_ERROR_ID, new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_lock_sat)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setContentIntent(settingsIntent())
+                .setAutoCancel(true)
+                .build());
+        shutdown();
         refreshTile();
     }
 
@@ -236,6 +457,14 @@ public final class LockService extends Service {
         long now = SystemClock.elapsedRealtime();
         if (!force && now - lastPublish < INTERVAL_MS) return;
         lastPublish = now;
+
+        // Answers already on their way when location was switched off are not live
+        boolean gpsOn = gpsEnabled();
+        if (!gpsOn) clearLive();
+        sGpsOn = gpsOn;
+        boolean isBlocked = gpsOn && blocked;
+        boolean blockedChanged = isBlocked != sBlocked;
+        sBlocked = isBlocked;
 
         // Dual-frequency chips report one entry per signal (L1 and L5 of the same
         // satellite), so count unique satellites by constellation + svid.
@@ -263,7 +492,6 @@ public final class LockService extends Service {
         sVisible = visible;
         sL5 = l5Sats.size();
 
-        boolean gpsOn = lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
         Location fix = lastFix;
         boolean locked = fix != null && now - lastFixElapsed < FIX_STALE_MS;
 
@@ -271,7 +499,10 @@ public final class LockService extends Service {
         String text;
         if (!gpsOn) {
             title = "Location is off";
-            text = "Turn on location to lock satellites";
+            text = "Turn on location, the satellites come by themselves";
+        } else if (isBlocked) {
+            title = "The system blocks location";
+            text = "Tap and allow Location all the time";
         } else if (locked) {
             title = String.format(Locale.US, "%d/%d sats locked", used, visible);
             StringBuilder sb = new StringBuilder();
@@ -292,7 +523,8 @@ public final class LockService extends Service {
         }
         nm.notify(NOTIF_ID, buildNotification(title, text));
 
-        if (used != lastTileUsed || locked != lastTileLocked) {
+        if (used != lastTileUsed || locked != lastTileLocked || gpsOn != lastTileGpsOn || blockedChanged) {
+            lastTileGpsOn = gpsOn;
             lastTileUsed = used;
             lastTileLocked = locked;
             refreshTile();
@@ -310,7 +542,7 @@ public final class LockService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 1,
                 new Intent(this, LockService.class).setAction(ACTION_STOP),
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        return new Notification.Builder(this, CHANNEL_ID)
+        Notification.Builder b = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_lock_sat)
                 .setContentTitle(title)
                 .setContentText(text)
@@ -319,8 +551,9 @@ public final class LockService extends Service {
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-                .addAction(new Notification.Action.Builder((Icon) null, "Stop", stop).build())
-                .build();
+                .addAction(new Notification.Action.Builder((Icon) null, "Stop", stop).build());
+        if (sBlocked) b.setContentIntent(settingsIntent());
+        return b.build();
     }
 
     private void refreshTile() {
@@ -342,16 +575,18 @@ public final class LockService extends Service {
         long now = SystemClock.elapsedRealtime();
         JSONObject o = new JSONObject();
         o.put("running", locking);
-        o.put("gps_on", lm.isProviderEnabled(LocationManager.GPS_PROVIDER));
+        boolean gpsOn = gpsEnabled();
+        o.put("gps_on", gpsOn);
         if (!locking) return o;
+        o.put("blocked", gpsOn && blocked);
 
         o.put("uptime_ms", now - startedElapsed);
-        o.put("ttff_ms", ttffMs);
-        o.put("used", sUsed);
-        o.put("visible", sVisible);
-        o.put("l5", sL5);
+        o.put("ttff_ms", gpsOn ? ttffMs : -1);
+        o.put("used", gpsOn ? sUsed : 0);
+        o.put("visible", gpsOn ? sVisible : 0);
+        o.put("l5", gpsOn ? sL5 : 0);
 
-        Location f = lastFix;
+        Location f = gpsOn ? lastFix : null;
         if (f != null) {
             JSONObject fix = new JSONObject();
             fix.put("lat", f.getLatitude());
@@ -365,7 +600,7 @@ public final class LockService extends Service {
         }
 
         JSONArray sats = new JSONArray();
-        GnssStatus st = lastStatus;
+        GnssStatus st = gpsOn ? lastStatus : null;
         if (st != null) {
             for (int i = 0; i < st.getSatelliteCount(); i++) {
                 JSONObject s = new JSONObject();
@@ -389,7 +624,10 @@ public final class LockService extends Service {
 
     @Override
     public void onDestroy() {
-        stopLocking();
+        synchronized (this) {
+            destroyed = true;   // a start still waiting on the GPS thread must not run any more
+            stopLocking();
+        }
         thread.quitSafely();
         super.onDestroy();
     }

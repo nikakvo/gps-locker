@@ -38,13 +38,8 @@ public final class ToggleActivity extends Activity {
         }
 
         if (!turnOn) {
-            if (LockService.sRunning) {
-                try {
-                    startService(new Intent(this, LockService.class).setAction(LockService.ACTION_STOP));
-                } catch (RuntimeException e) {
-                    Log.e(LockService.TAG, "Stop failed", e);
-                }
-            }
+            // Also when sRunning is false: a service without a lock must go too
+            stopService(new Intent(this, LockService.class));
             close();
             return;
         }
